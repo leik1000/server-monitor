@@ -25,11 +25,46 @@ def cookie_header(value):
     return ""
 
 
+MCP_OAUTH_KEYS = (
+    "type", "status", "oauth_status", "client_id", "refresh_token", "team_id",
+    "team_name", "email", "scope", "token_endpoint", "obtained_at",
+    "validated_at", "expires_in", "balance_credits", "error",
+)
+
+
+def normalize_mcp_oauth(value):
+    """Keep the MCP OAuth record exported by luma_register, minus unrelated data."""
+    if isinstance(value, dict) and "mcp_oauth" in value and "refresh_token" not in value:
+        value = value.get("mcp_oauth")
+    if not isinstance(value, dict):
+        return ""
+    record = {}
+    for key in MCP_OAUTH_KEYS:
+        if key not in value:
+            continue
+        item = value[key]
+        if item is None:
+            continue
+        if isinstance(item, str):
+            item = item.strip()
+            if not item and key not in {"error"}:
+                continue
+        elif not isinstance(item, (int, float)):
+            continue
+        record[key] = item
+    if not record or not (record.get("refresh_token") or record.get("status")):
+        return ""
+    text = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    return text if len(text) <= 8192 else ""
+
+
 def normalize_account(item):
     email, name = "", ""
+    mcp_oauth = ""
     if isinstance(item, dict):
         email = str(item.get("email") or item.get("_bind_email") or "").strip().lower()
         name = str(item.get("name") or email or "").strip()[:320]
+        mcp_oauth = normalize_mcp_oauth(item.get("mcp_oauth"))
         usage = item.get("_usage") if isinstance(item.get("_usage"), dict) else {}
         # Match the existing Luma importer: explicit cookie, then exported fallback.
         value = item.get("cookie") or item.get("cookies") or usage.get("cookie_header") or item.get("session_cookies")
@@ -52,7 +87,7 @@ def normalize_account(item):
     fingerprint = hashlib.sha256(json.dumps(sorted(pairs), ensure_ascii=False).encode()).hexdigest()
     identity = hashlib.sha256(("email:" + email).encode()).hexdigest() if email else fingerprint
     return {"cookie": cookie, "name": name or f"account-{fingerprint[:8]}",
-            "fingerprint": fingerprint, "identity": identity}
+            "fingerprint": fingerprint, "identity": identity, "mcp_oauth": mcp_oauth}
 
 
 def parse_document(text):
@@ -135,6 +170,7 @@ class AccountPool:
                 CREATE TABLE IF NOT EXISTS accounts (
                     id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL,
                     identity TEXT UNIQUE NOT NULL, name TEXT NOT NULL, cookie TEXT NOT NULL,
+                    mcp_oauth TEXT NOT NULL DEFAULT '',
                     state TEXT NOT NULL DEFAULT 'available', created_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS accounts_state ON accounts(state,created_at);
                 CREATE TABLE IF NOT EXISTS delivered (
@@ -156,6 +192,10 @@ class AccountPool:
                     profile_id TEXT NOT NULL DEFAULT '', already_exists INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS items_job_state ON job_items(job_id,state);
             """)
+            account_columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)")}
+            if "mcp_oauth" not in account_columns:
+                conn.execute("ALTER TABLE accounts ADD COLUMN mcp_oauth TEXT NOT NULL DEFAULT ''")
+                conn.commit()
         # Delivery history records events, not inventory identities. Upgrade older
         # databases atomically so re-imported accounts can be delivered again.
         with self.db() as conn:
@@ -175,9 +215,12 @@ class AccountPool:
         if conn.execute("SELECT 1 FROM accounts WHERE fingerprint=? OR identity=?",
                         (account["fingerprint"], account["identity"])).fetchone():
             return False
-        conn.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?,?)",
+        conn.execute("""INSERT INTO accounts
+            (id,fingerprint,identity,name,cookie,mcp_oauth,state,created_at)
+            VALUES (?,?,?,?,?,?,?,?)""",
                      (uuid.uuid4().hex, account["fingerprint"], account["identity"],
-                      account["name"], account["cookie"], state, time.time()))
+                      account["name"], account["cookie"], account.get("mcp_oauth") or "",
+                      state, time.time()))
         return True
 
     def migrate(self, path):
@@ -211,16 +254,26 @@ class AccountPool:
                     "invalid_count": invalid, "errors": errors}
         now = time.time()
         rows = [(uuid.uuid4().hex, a["fingerprint"], a["identity"], a["name"], a["cookie"],
-                 now) for a in accounts]
+                 a.get("mcp_oauth") or "", now) for a in accounts]
         # SQLite has one writer. One executemany/commit avoids per-file fsync and
         # lock contention, while unique indexes handle in-batch/concurrent duplicates.
         with self.db() as conn:
             before = conn.total_changes
+            # Re-importing an existing available account with MCP credentials fills
+            # in the OAuth record without touching its cookie or state.
+            for account in accounts:
+                mcp_oauth = account.get("mcp_oauth") or ""
+                if mcp_oauth:
+                    conn.execute("""UPDATE accounts SET mcp_oauth=?
+                        WHERE identity=? AND state='available'
+                          AND COALESCE(mcp_oauth,'') <> ?""",
+                        (mcp_oauth, account["identity"], mcp_oauth))
+            existing_updated = conn.total_changes - before
             conn.executemany("""INSERT INTO accounts
-                (id,fingerprint,identity,name,cookie,state,created_at)
-                VALUES (?,?,?,?,?,'available',?)
+                (id,fingerprint,identity,name,cookie,mcp_oauth,state,created_at)
+                VALUES (?,?,?,?,?,?,'available',?)
                 ON CONFLICT DO NOTHING""", rows)
-            added = conn.total_changes - before
+            added = conn.total_changes - before - existing_updated
         return {"imported_count": added, "duplicate_count": len(accounts) - added,
                 "invalid_count": invalid, "errors": errors}
 
@@ -235,10 +288,13 @@ class AccountPool:
             assigned = conn.execute(
                 "SELECT COUNT(*) FROM delivered WHERE created_at>=? AND created_at<?",
                 (day_start.timestamp(), day_end.timestamp())).fetchone()[0]
+            mcp_bound = conn.execute(
+                "SELECT COUNT(*) FROM accounts WHERE COALESCE(mcp_oauth, '') <> ''").fetchone()[0]
         return {"total": sum(states.values()), "available": states.get("available", 0),
                 "assigning": states.get("reserved", 0) - items.get("unknown", 0) - items.get("failed", 0),
                 "unknown": items.get("unknown", 0), "failed": items.get("failed", 0),
-                "legacy_review": states.get("legacy_review", 0), "assigned": assigned}
+                "legacy_review": states.get("legacy_review", 0), "assigned": assigned,
+                "mcp_oauth": mcp_bound}
 
     def create_jobs(self, allocations, batch_size=50, source="manual"):
         if not 1 <= batch_size <= 100 or not allocations:
@@ -296,7 +352,7 @@ class AccountPool:
             job = dict(job)
             # A dead worker may have sent these. They remain pinned to this job/target.
             conn.execute("UPDATE job_items SET state='unknown',error='执行中断，使用原幂等键确认' WHERE job_id=? AND state='inflight'", (job["id"],))
-            rows = conn.execute("""SELECT i.*,a.cookie FROM job_items i JOIN accounts a ON a.id=i.account_id
+            rows = conn.execute("""SELECT i.*,a.cookie,a.mcp_oauth FROM job_items i JOIN accounts a ON a.id=i.account_id
                 WHERE job_id=? AND (i.state='queued' OR (i.state='unknown' AND attempts<3))
                 ORDER BY i.rowid LIMIT ?""", (job["id"], job["batch_size"])).fetchall()
             if not rows:

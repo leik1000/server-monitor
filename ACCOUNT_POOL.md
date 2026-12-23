@@ -54,9 +54,11 @@ Luma 端相关修改：
 
 也支持对象数组、`{"items": [...]}`、`_usage.cookie_header`、`session_cookies` 字典和每行一个 Cookie。
 
+账号文件如果是 `luma_register` 导出的 MCP 绑定账号（带 `mcp_oauth` 字段，例如 `{"email": "...", "cookie": "...", "mcp_oauth": {"status": "ok", "client_id": "...", "refresh_token": "...", "team_name": "Personal", ...}}`），号池会保留 `mcp_oauth` 凭证记录（JSON 文本，仅保留 OAuth 相关字段）并在分配时原样转发给目标 Luma 的 `/api/v1/refresh-profiles/import-dispatch`，目标会同时写入 Cookie 和 MCP 凭据。目标 Luma 需要先升级到声明 `mcp_oauth: true` 能力（`/api/v1/refresh-profiles/dispatch-capabilities`）的版本，否则包含 MCP 凭证的任务不会发送，会停在待确认，升级目标后重试即可。
+
 账号 JSON 中同时包含多个 Cookie 来源时，按 `cookie` → `cookies` → `_usage.cookie_header` → `session_cookies` 的顺序取第一个非空来源，保持显式 Cookie 与现有 Luma 导入入口一致，不混合不同时刻的会话。
 
-只保存名称、规范化邮箱指纹、Cookie 指纹及 Cookie，不保存账号文件中的邮箱密码、手机号等其他字段。仅与当前号池查重：邮箱相同（去除首尾空格、忽略大小写）或规范化 Cookie 相同（忽略字段顺序）会跳过。已分配成功并移出号池的账号允许重新导入；正在分配、失败或待确认等仍留在号池的账号继续参与查重。文件只读取上传，原始本地文件不会被移动或删除。
+只保存名称、规范化邮箱指纹、Cookie 指纹、Cookie 及 `mcp_oauth` 凭据记录，不保存账号文件中的邮箱密码、手机号等其他字段。仅与当前号池查重：邮箱相同（去除首尾空格、忽略大小写）或规范化 Cookie 相同（忽略字段顺序）会跳过。已分配成功并移出号池的账号允许重新导入；正在分配、失败或待确认等仍留在号池的账号继续参与查重。文件只读取上传，原始本地文件不会被移动或删除。
 
 ## 库存与任务状态
 

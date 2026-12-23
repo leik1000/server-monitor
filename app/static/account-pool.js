@@ -29,6 +29,7 @@
       $("cookiePoolSummary").innerHTML = [
         ["可分配账号", summary.available, "pool-available"], ["排队 / 导入中", summary.assigning, ""],
         ["待确认", summary.unknown, ""], ["失败待处理", summary.failed, ""], ["今日已分配", summary.assigned, ""],
+        ...(summary.mcp_oauth ? [["含 MCP 凭证", summary.mcp_oauth, ""]] : []),
         ...(summary.legacy_review ? [["旧号池待核对", summary.legacy_review, ""]] : []),
       ].map(([label, value, cls]) => `<div class="pool-stat ${cls}"><span>${label}</span><strong>${fmtNumber(value)}</strong></div>`).join("");
       if (summary.assigning > 0 || summary.unknown > 0) delay = 2000;
@@ -109,7 +110,11 @@
       if (!item || typeof item !== "object" || Array.isArray(item)) return item;
       const cookie = [item.cookie, item.cookies, item._usage?.cookie_header, item.session_cookies].find(present);
       if (!cookie) return item;
-      return { email: item.email || item._bind_email || "", name: item.name || "", cookie };
+      const compact = { email: item.email || item._bind_email || "", name: item.name || "", cookie };
+      if (item.mcp_oauth && typeof item.mcp_oauth === "object" && !Array.isArray(item.mcp_oauth)) {
+        compact.mcp_oauth = item.mcp_oauth;
+      }
+      return compact;
     };
     try {
       const parsed = JSON.parse(text.replace(/^\uFEFF/, ""));

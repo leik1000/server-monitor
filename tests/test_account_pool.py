@@ -269,5 +269,120 @@ class DispatcherTests(PoolFixture):
         self.assertEqual(self.pool.summary()["unknown"], 1)
 
 
+class McpOAuthPoolTests(PoolFixture):
+    MCP = {
+        "type": "luma_mcp_oauth",
+        "status": "ok",
+        "client_id": "client_x",
+        "refresh_token": "rt-secret",
+        "team_id": "team-1",
+        "team_name": "Personal",
+        "email": "mcp@example.test",
+        "scope": "openid profile email offline_access",
+        "balance_credits": 3000,
+        "error": "",
+        "unrelated": "drop-me",
+    }
+
+    def test_import_preserves_mcp_oauth_and_strips_unrelated_fields(self):
+        account = {"email": "mcp@example.test", "cookie": "session=mcp",
+                   "password": "must-not-persist", "mcp_oauth": self.MCP}
+        rows = parse_document(json.dumps(account))
+        result = self.pool.import_items(rows)
+        self.assertEqual(result["imported_count"], 1)
+        with self.pool.db() as conn:
+            row = dict(conn.execute("SELECT * FROM accounts").fetchone())
+        stored = json.loads(row["mcp_oauth"])
+        self.assertEqual(stored["refresh_token"], "rt-secret")
+        self.assertEqual(stored["team_name"], "Personal")
+        self.assertEqual(stored["balance_credits"], 3000)
+        self.assertNotIn("unrelated", stored)
+        self.assertNotIn("password", row)
+        self.assertEqual(self.pool.summary()["mcp_oauth"], 1)
+        # mcp_oauth alone never makes an item a valid account without a cookie.
+        self.assertEqual(self.pool.import_items([{"email": "x@example.test", "mcp_oauth": self.MCP}])["invalid_count"], 1)
+        self.assertEqual(self.pool.import_items([{"cookie": "session=plain"}])["imported_count"], 1)
+        self.assertEqual(self.pool.summary()["mcp_oauth"], 1)
+
+    def test_reimport_adds_mcp_oauth_to_existing_available_account(self):
+        first = self.pool.import_items([{"email": "late@example.test", "cookie": "session=late"}])
+        self.assertEqual((first["imported_count"], first["duplicate_count"]), (1, 0))
+        self.assertEqual(self.pool.summary()["mcp_oauth"], 0)
+        second = self.pool.import_items([{"email": "late@example.test", "cookie": "session=late",
+                                          "mcp_oauth": self.MCP}])
+        self.assertEqual((second["imported_count"], second["duplicate_count"]), (0, 1))
+        self.assertEqual(self.pool.summary()["mcp_oauth"], 1)
+        with self.pool.db() as conn:
+            row = dict(conn.execute("SELECT cookie, mcp_oauth FROM accounts").fetchone())
+        self.assertEqual(row["cookie"], "session=late")
+        self.assertEqual(json.loads(row["mcp_oauth"])["refresh_token"], "rt-secret")
+
+    def test_invalid_mcp_oauth_shapes_are_ignored(self):
+        from app.account_pool import normalize_account, normalize_mcp_oauth
+        self.assertEqual(normalize_mcp_oauth("bad"), "")
+        self.assertEqual(normalize_mcp_oauth({}), "")
+        self.assertEqual(normalize_mcp_oauth({"unrelated": 1}), "")
+        wrapped_json = normalize_mcp_oauth({"mcp_oauth": self.MCP})
+        self.assertEqual(json.loads(wrapped_json)["refresh_token"], "rt-secret")
+        wrapped = normalize_account({"email": "a@example.test", "cookie": "session=a",
+                                     "mcp_oauth": {"mcp_oauth": self.MCP}})
+        self.assertEqual(json.loads(wrapped["mcp_oauth"])["refresh_token"], "rt-secret")
+        bad = normalize_account({"email": "a@example.test", "cookie": "session=a", "mcp_oauth": ["x"]})
+        self.assertEqual(bad["mcp_oauth"], "")
+
+    def test_existing_database_gains_mcp_oauth_column(self):
+        import sqlite3
+        from contextlib import closing
+        old_path = Path(self.temp.name) / "old.sqlite3"
+        with closing(sqlite3.connect(old_path)) as conn:
+            with conn:
+                conn.execute("""CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL,
+                    identity TEXT UNIQUE NOT NULL, name TEXT NOT NULL, cookie TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'available', created_at REAL NOT NULL)""")
+                conn.execute("INSERT INTO accounts VALUES ('1','fp','id','old@example.test','session=old','available',1)")
+        pool = AccountPool(old_path)
+        pool.initialize()
+        with pool.db() as conn:
+            row = dict(conn.execute("SELECT * FROM accounts WHERE id='1'").fetchone())
+        self.assertEqual(row["mcp_oauth"], "")
+
+    def test_dispatcher_sends_mcp_oauth_and_requires_capability(self):
+        self.pool.import_items([{"email": "mcp@example.test", "cookie": "session=mcp",
+                                 "mcp_oauth": self.MCP}])
+        self.pool.create_jobs([(target(), 1)])
+        sent = []
+
+        class Client:
+            def __init__(self, capability):
+                self.capability = capability
+            async def get_json(self, path):
+                return self.capability
+            async def post_json(self, path, body):
+                if path.endswith("dispatch-receipts"):
+                    return {"items": []}
+                sent.append(body)
+                return {"items": [{"import_key": item["import_key"], "persisted": True, "profile_id": "p1"}
+                                  for item in body["items"]]}
+            async def close(self):
+                pass
+
+        # Old target without mcp_oauth capability: nothing is sent, job waits for retry.
+        old = Client({"version": 1, "durable_receipts": True})
+        asyncio.run(Dispatcher(self.pool, lambda: [target()], lambda t: old).deliver(self.pool.claim()))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.pool.summary()["unknown"], 1)
+        with self.pool.db() as conn:
+            conn.execute("UPDATE jobs SET retry_at=0")
+        # Upgraded target: the stored MCP OAuth record is forwarded unchanged.
+        new = Client({"version": 1, "durable_receipts": True, "mcp_oauth": True})
+        asyncio.run(Dispatcher(self.pool, lambda: [target()], lambda t: new).deliver(self.pool.claim()))
+        self.assertEqual(len(sent), 1)
+        forwarded = sent[0]["items"][0]["mcp_oauth"]
+        self.assertEqual(forwarded["refresh_token"], "rt-secret")
+        self.assertEqual(forwarded["team_name"], "Personal")
+        self.assertEqual(self.pool.summary()["total"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

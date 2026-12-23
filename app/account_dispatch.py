@@ -1,10 +1,24 @@
 import asyncio
+import json
 import logging
 
 import httpx
 
 
 logger = logging.getLogger(__name__)
+
+
+def dispatch_item_payload(item):
+    payload = {"import_key": item["id"], "cookie": item["cookie"], "name": item["name"]}
+    raw = str(item.get("mcp_oauth") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            payload["mcp_oauth"] = parsed
+    return payload
 
 
 class Dispatcher:
@@ -37,6 +51,10 @@ class Dispatcher:
             if capability.get("version") != 1 or capability.get("durable_receipts") is not True:
                 await asyncio.to_thread(self.pool.finish, job, None, "请先升级目标 Luma 服务以支持持久化导入回执")
                 return
+            has_mcp_oauth = any(str(item.get("mcp_oauth") or "").strip() for item in job["items"])
+            if has_mcp_oauth and capability.get("mcp_oauth") is not True:
+                await asyncio.to_thread(self.pool.finish, job, None, "目标服务器 Luma 版本不支持 MCP OAuth 凭证导入，请更新目标后重试")
+                return
             receipts = []
             retry_items = [item for item in job["items"] if item["attempts"] > 0]
             if retry_items:
@@ -49,7 +67,7 @@ class Dispatcher:
             remaining = [i for i in job["items"] if i["id"] not in confirmed]
             if remaining:
                 result = await client.post_json("/api/v1/refresh-profiles/import-dispatch", {
-                    "items": [{"import_key": i["id"], "cookie": i["cookie"], "name": i["name"]} for i in remaining]
+                    "items": [dispatch_item_payload(i) for i in remaining]
                 })
                 returned = result.get("items", [])
                 if isinstance(returned, list):
